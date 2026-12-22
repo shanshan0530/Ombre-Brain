@@ -3589,7 +3589,10 @@ function showLogin() {
 }
 
 async function showRecovery() {
-  const r = await fetch('/auth/recovery-question');
+  const s = await fetch('/auth/recovery-question', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+  if (!s.ok) return showAuthError(await readAuthFailure(s, '当前连接未获准进入急救模式'));
+  const r = await fetch('/auth/recovery-question', { credentials: 'same-origin', cache: 'no-store' });
+  if (!r.ok) return showAuthError(await readAuthFailure(r, '无法读取安全问题'));
   const d = await r.json();
   if (!d.question) return showAuthError('未设置安全问题，无法使用急救模式');
   document.getElementById('auth-recovery-question').textContent = d.question;

@@ -7,8 +7,8 @@
     },
     {
       "path": "frontend/dashboard.html",
-      "sha256": "61a2a34f2f82bfd12f1c64027a7fe9367ba791b8bf48b7246d761eb0b8d2c836",
-      "size": 533695
+      "sha256": "69041ee3d1754608f2e74d4e4638f37b495ae92c8559f1c9ea84918fd6a72396",
+      "size": 534061
     },
     {
       "path": "frontend/favicon.svg",
@@ -972,8 +972,8 @@
     },
     {
       "path": "src/web/auth.py",
-      "sha256": "ddc3fa8d6ce3653f53f2920fc9d5df01eb5e34b85ed928cde0ff0da97f4f5be7",
-      "size": 22690
+      "sha256": "3781ba34a23631c322205ba637ac7131546f601757457db1a14ea31fd7819423",
+      "size": 28907
     },
     {
       "path": "src/web/buckets.py",

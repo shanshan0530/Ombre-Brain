@@ -11,9 +11,12 @@ web/auth.py — Dashboard 鉴权相关 HTTP 路由
 """
 
 import asyncio
+from collections import OrderedDict
 import ipaddress
 import os
+import secrets
 import threading
+import time
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -24,6 +27,13 @@ _MAX_PASSWORD_CHARS = 1024
 _MAX_SECURITY_QUESTION_CHARS = 500
 _MAX_SECURITY_ANSWER_CHARS = 1024
 _PASSWORD_WORK_MAX_CONCURRENCY = 2
+_RECOVERY_COOKIE_NAME = "ombre_recovery"
+_RECOVERY_SESSION_TTL_SECONDS = 600
+_RECOVERY_MAX_ACTIVE_SESSIONS = 64
+_RECOVERY_MAX_SESSION_FAILURES = 5
+
+_recovery_sessions: OrderedDict[str, dict] = OrderedDict()
+_recovery_session_lock = threading.RLock()
 
 
 class _CrossLoopSemaphore:
@@ -187,6 +197,119 @@ def _setup_request_allowed(request: Request) -> bool:
     return _is_explicit_loopback_host(host) and _request_has_one_loopback_host(
         request
     )
+
+
+def _prune_recovery_sessions_locked(now: float) -> None:
+    generation = sh._credential_generation_snapshot()
+    for tok, meta in list(_recovery_sessions.items()):
+        if (
+            meta.get("expires", 0.0) <= now
+            or meta.get("generation") != generation
+            or meta.get("failures", 0) >= _RECOVERY_MAX_SESSION_FAILURES
+        ):
+            _recovery_sessions.pop(tok, None)
+
+
+def _clear_recovery_sessions() -> None:
+    with _recovery_session_lock:
+        _recovery_sessions.clear()
+
+
+def _issue_recovery_session() -> str:
+    now = time.time()
+    generation = sh._credential_generation_snapshot()
+    with _recovery_session_lock:
+        _prune_recovery_sessions_locked(now)
+        while len(_recovery_sessions) >= _RECOVERY_MAX_ACTIVE_SESSIONS:
+            _recovery_sessions.popitem(last=False)
+        session_id = secrets.token_urlsafe(32)
+        _recovery_sessions[session_id] = {
+            "expires": now + _RECOVERY_SESSION_TTL_SECONDS,
+            "generation": generation,
+            "failures": 0,
+        }
+        return session_id
+
+
+def _extract_recovery_session_id(request: Request) -> str:
+    cookies = getattr(request, "cookies", None) or {}
+    cookie_val = str(cookies.get(_RECOVERY_COOKIE_NAME, "") or "").strip()
+    if cookie_val:
+        return cookie_val
+    headers = getattr(request, "headers", None) or {}
+    header_val = str(headers.get("X-Ombre-Recovery-Session", "") or "").strip()
+    if header_val:
+        return header_val
+    auth = str(headers.get("Authorization", "") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _recovery_initiation_allowed(request: Request) -> tuple[bool, bool]:
+    """Check whether caller may enter recovery and receive a recovery session.
+
+    Returns ``(allowed, supplied_bad_secret)``.
+    """
+    if sh._is_authenticated(request):
+        return True, False
+
+    headers = getattr(request, "headers", None) or {}
+    supplied_rec = str(headers.get("X-Ombre-Recovery-Token", "") or "").strip()
+    supplied_setup = str(headers.get("X-Ombre-Setup-Token", "") or "").strip()
+    configured_rec = os.environ.get("OMBRE_RECOVERY_TOKEN", "").strip()
+    configured_setup = os.environ.get("OMBRE_SETUP_TOKEN", "").strip()
+
+    if supplied_rec:
+        target = configured_rec or configured_setup
+        if target and sh._constant_time_text_equal(target, supplied_rec):
+            return True, False
+        return False, True
+
+    if supplied_setup:
+        if configured_setup and sh._constant_time_text_equal(
+            configured_setup, supplied_setup
+        ):
+            return True, False
+        return False, True
+
+    return _setup_request_allowed(request), False
+
+
+def _has_valid_recovery_session(request: Request) -> tuple[bool, bool]:
+    """Check whether caller holds an active recovery session.
+
+    Returns ``(valid, supplied_invalid_session)``.
+    """
+    if sh._is_authenticated(request):
+        return True, False
+
+    session_id = _extract_recovery_session_id(request)
+    if not session_id:
+        return False, False
+
+    now = time.time()
+    with _recovery_session_lock:
+        _prune_recovery_sessions_locked(now)
+        meta = _recovery_sessions.get(session_id)
+        if meta is None:
+            return False, True
+        _recovery_sessions.move_to_end(session_id)
+        return True, False
+
+
+def _record_recovery_session_failure(request: Request) -> None:
+    session_id = _extract_recovery_session_id(request)
+    if not session_id:
+        return
+    with _recovery_session_lock:
+        meta = _recovery_sessions.get(session_id)
+        if meta is None:
+            return
+        failures = int(meta.get("failures", 0)) + 1
+        meta["failures"] = failures
+        if failures >= _RECOVERY_MAX_SESSION_FAILURES:
+            _recovery_sessions.pop(session_id, None)
 
 
 def _revoke_mcp_grants() -> None:
@@ -421,12 +544,57 @@ def register(mcp) -> None:
         sh._set_session_cookie(resp, token, request)
         return resp
 
-    @mcp.custom_route("/auth/recovery-question", methods=["GET"])
+    @mcp.custom_route("/auth/recovery-question", methods=["GET", "POST"])
     async def auth_recovery_question(request: Request) -> Response:
-        """Return the configured security question (public, no auth needed)."""
+        """Issue a short-lived recovery session (POST) or read question within one (GET)."""
         from starlette.responses import JSONResponse
+
+        retry = sh._login_retry_after(request)
+        if retry:
+            return JSONResponse(
+                {"error": f"尝试过于频繁，请 {retry} 秒后再试"},
+                status_code=429,
+                headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+            )
+
+        method = str(getattr(request, "method", "GET") or "GET").upper()
+        if method == "POST":
+            allowed, bad_secret = _recovery_initiation_allowed(request)
+            if not allowed:
+                if bad_secret:
+                    sh._record_login_failure(request)
+                return JSONResponse(
+                    {"error": "Unauthorized"},
+                    status_code=401,
+                    headers={"Cache-Control": "no-store"},
+                )
+            session_id = _issue_recovery_session()
+            resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+            resp.set_cookie(
+                _RECOVERY_COOKIE_NAME,
+                session_id,
+                httponly=True,
+                samesite="lax",
+                secure=sh._is_https_request(request),
+                max_age=_RECOVERY_SESSION_TTL_SECONDS,
+                path="/auth",
+            )
+            return resp
+
+        valid, supplied_invalid = _has_valid_recovery_session(request)
+        if not valid:
+            if supplied_invalid:
+                sh._record_login_failure(request)
+            return JSONResponse(
+                {"error": "Unauthorized"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
         q = sh._load_auth_data().get("security_question", "")
-        return JSONResponse({"question": q or None})
+        return JSONResponse(
+            {"question": q or None},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @mcp.custom_route("/auth/recover", methods=["POST"])
     async def auth_recover(request: Request) -> Response:
@@ -449,15 +617,18 @@ def register(mcp) -> None:
             return JSONResponse({"error": "Invalid JSON"}, status_code=400)
         body = _json_object(body)
         if body is None:
+            _record_recovery_session_failure(request)
             sh._record_login_failure(request)
             return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
         answer = body.get("answer", "")
         new_pwd = body.get("new_password", "")
         if not isinstance(answer, str) or not isinstance(new_pwd, str):
+            _record_recovery_session_failure(request)
             sh._record_login_failure(request)
             return JSONResponse({"error": "恢复参数格式无效"}, status_code=400)
         new_pwd = new_pwd.strip()
         if len(answer) > _MAX_SECURITY_ANSWER_CHARS:
+            _record_recovery_session_failure(request)
             sh._record_login_failure(request)
             return JSONResponse({"error": "答案格式无效"}, status_code=400)
         global_retry = sh._reserve_global_login_attempt()
@@ -477,6 +648,7 @@ def register(mcp) -> None:
                 headers={"Retry-After": str(queued_retry)},
             )
         if not verified:
+            _record_recovery_session_failure(request)
             sh._record_login_failure(request)
             return JSONResponse({"error": "答案不正确"}, status_code=401)
         if not 6 <= len(new_pwd) <= _MAX_PASSWORD_CHARS:
@@ -492,9 +664,11 @@ def register(mcp) -> None:
                 status_code=409,
                 headers={"Cache-Control": "no-store"},
             )
+        _clear_recovery_sessions()
         sh._record_login_success(request)
         resp = JSONResponse({"ok": True})
         sh._set_session_cookie(resp, token, request)
+        resp.delete_cookie(_RECOVERY_COOKIE_NAME, path="/auth")
         return resp
 
     @mcp.custom_route("/auth/security-question", methods=["POST"])
